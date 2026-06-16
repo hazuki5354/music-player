@@ -1,0 +1,505 @@
+import os
+import sys
+import json
+import tkinter as tk
+from tkinter import messagebox, simpledialog
+
+try:
+    import pygame
+except ImportError:
+    pygame = None
+
+try:
+    import moviepy.editor as mp
+    HAS_MOVIEPY = True
+except:
+    HAS_MOVIEPY = False
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    HAS_DND = True
+except ImportError:
+    HAS_DND = False
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.path.join(SCRIPT_DIR, "qianqian_data.json")
+
+class QianQianClassicClone:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("TTPlayer")
+        self.root.geometry("420x460") 
+        self.root.configure(bg="#111113")
+        
+        self.root.resizable(True, True)
+        
+        self.all_playlists = {"Main List": []}
+        self.current_playlist_name = "Main List"
+        self.current_index = -1
+        self.is_looping = False
+        self.is_playing = False
+        self.active_file_path = "" 
+        self.temp_audio_files = []
+        self.current_time_offset = 0.0  
+        self.track_duration = 0.0
+        
+        if pygame:
+            pygame.mixer.init()
+            
+        self.setup_ui()
+        self.load_data()
+        self.refresh_listbox()
+        self.update_timeline()
+
+        # AUTOPLAY ON LAUNCH: Automatically select and play the first track if available
+        current_list = self.all_playlists.get(self.current_playlist_name, [])
+        if current_list:
+            self.current_index = 0
+            self.listbox.selection_set(0)
+            self.play_audio()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+    def setup_ui(self):
+        # 1. TOP MODULE: TRACK DISPLAY
+        self.top_module = tk.Frame(self.root, bg="#1a1a1c", bd=1, relief=tk.RAISED)
+        self.top_module.pack(fill=tk.X, padx=8, pady=(8, 4))
+        
+        self.title_canvas = tk.Canvas(self.top_module, bg="#08080a", height=32, highlightthickness=0)
+        self.title_canvas.pack(fill=tk.X, padx=6, pady=6)
+        self.title_label = tk.Label(self.title_canvas, text="TTPlayer | Welcome", fg="#00ffcc", bg="#08080a", font=("Consolas", 10, "bold"))
+        self.title_label.pack(pady=5)
+
+        # 2. MIDDLE MODULE: TIMELINE & CONTROLS
+        self.console_module = tk.Frame(self.root, bg="#1a1a1c", bd=1, relief=tk.RAISED)
+        self.console_module.pack(fill=tk.X, padx=8, pady=4)
+        
+        self.slider_frame = tk.Frame(self.console_module, bg="#1a1a1c")
+        self.slider_frame.pack(fill=tk.X, padx=8, pady=6)
+        
+        self.time_start_label = tk.Label(self.slider_frame, text="00:00", fg="#8a8a9a", bg="#1a1a1c", font=("Consolas", 9))
+        self.time_start_label.pack(side=tk.LEFT)
+        
+        self.timeline = tk.Scale(self.slider_frame, from_=0, to=100, orient=tk.HORIZONTAL, bg="#1a1a1c", fg="#1a1a1c", troughcolor="#08080a", activebackground="#00ffcc", highlightthickness=0, showvalue=False)
+        self.timeline.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.timeline.bind("<ButtonRelease-1>", self.seek_audio_robust) 
+        
+        self.time_end_label = tk.Label(self.slider_frame, text="00:00", fg="#8a8a9a", bg="#1a1a1c", font=("Consolas", 9))
+        self.time_end_label.pack(side=tk.RIGHT)
+        
+        self.button_frame = tk.Frame(self.console_module, bg="#1a1a1c")
+        self.button_frame.pack(fill=tk.X, padx=8, pady=(0, 8))
+        
+        self.play_btn = tk.Button(self.button_frame, text="▶ PLAY", command=self.toggle_play_pause, bg="#2d2d30", fg="#ffffff", activebackground="#00ffcc", activeforeground="#121216", bd=1, width=12, font=("Arial", 9, "bold"))
+        self.play_btn.pack(side=tk.LEFT, padx=2)
+        
+        self.loop_btn = tk.Button(self.button_frame, text="🔁 LOOP: OFF", command=self.toggle_loop, bg="#2d2d30", fg="#ffffff", bd=1, width=14, font=("Arial", 9, "bold"))
+        self.loop_btn.pack(side=tk.LEFT, padx=4)
+
+        self.vol_frame = tk.Frame(self.button_frame, bg="#1a1a1c")
+        self.vol_frame.pack(side=tk.RIGHT, padx=4)
+        
+        self.vol_slider = tk.Scale(self.vol_frame, from_=0, to=100, orient=tk.HORIZONTAL, bg="#1a1a1c", troughcolor="#08080a", activebackground="#00ffcc", highlightthickness=0, showvalue=False, width=8, length=80, command=self.change_volume)
+        self.vol_slider.set(70)
+        self.vol_slider.pack(side=tk.RIGHT)
+        
+        self.vol_label = tk.Label(self.vol_frame, text="🔊", fg="#ffffff", bg="#1a1a1c", font=("Arial", 9))
+        self.vol_label.pack(side=tk.RIGHT, padx=2)
+        
+        if pygame:
+            pygame.mixer.music.set_volume(0.7)
+
+        # 3. BOTTOM MODULE: PLAYLIST MANAGER
+        self.playlist_module = tk.Frame(self.root, bg="#1a1a1c", bd=1, relief=tk.RAISED)
+        self.playlist_module.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 8))
+        
+        self.pl_header = tk.Frame(self.playlist_module, bg="#222226", height=30)
+        self.pl_header.pack(fill=tk.X)
+        self.pl_header.pack_propagate(False)
+        
+        self.pl_title = tk.Label(self.pl_header, text="LIST: MAIN LIST", fg="#ffffff", bg="#222226", font=("Arial", 8, "bold"))
+        self.pl_title.pack(side=tk.LEFT, padx=8)
+        
+        self.del_p_btn = tk.Button(self.pl_header, text="DELETE", command=self.delete_playlist, bg="#3d2222", fg="#ff8888", bd=0, font=("Arial", 7, "bold"), padx=4)
+        self.del_p_btn.pack(side=tk.RIGHT, padx=4)
+
+        self.ren_p_btn = tk.Button(self.pl_header, text="RENAME", command=self.rename_playlist, bg="#2d2d30", fg="#ffffaa", bd=0, font=("Arial", 7, "bold"), padx=4)
+        self.ren_p_btn.pack(side=tk.RIGHT, padx=4)
+
+        self.switch_p_btn = tk.Button(self.pl_header, text="SWITCH", command=self.switch_playlist, bg="#2d2d30", fg="#ffffff", bd=0, font=("Arial", 7, "bold"), padx=4)
+        self.switch_p_btn.pack(side=tk.RIGHT, padx=4)
+
+        self.add_p_btn = tk.Button(self.pl_header, text="+ NEW LIST", command=self.create_playlist, bg="#2d2d30", fg="#00ffcc", bd=0, font=("Arial", 7, "bold"), padx=4)
+        self.add_p_btn.pack(side=tk.RIGHT, padx=4)
+
+        if not HAS_DND:
+            self.add_f_btn = tk.Button(self.pl_header, text="+ ADD FILES", command=self.manual_add_files, bg="#2d2d30", fg="#00ffcc", bd=0, font=("Arial", 7, "bold"), padx=4)
+            self.add_f_btn.pack(side=tk.RIGHT, padx=4)
+            
+        self.list_frame = tk.Frame(self.playlist_module, bg="#08080a")
+        self.list_frame.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+        
+        self.side_sort_bar = tk.Frame(self.list_frame, bg="#08080a")
+        self.side_sort_bar.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 0))
+        
+        self.up_btn = tk.Button(self.side_sort_bar, text="▲", command=self.move_up, bg="#1a1a1c", fg="#fff", activebackground="#00ffcc", bd=0, font=("Arial", 8), width=3, height=2)
+        self.up_btn.pack(pady=2)
+        
+        self.down_btn = tk.Button(self.side_sort_bar, text="▼", command=self.move_down, bg="#1a1a1c", fg="#fff", activebackground="#00ffcc", bd=0, font=("Arial", 8), width=3, height=2)
+        self.down_btn.pack(pady=2)
+
+        self.del_btn = tk.Button(self.side_sort_bar, text="✕", command=self.delete_song, bg="#331111", fg="#ff6666", bd=0, font=("Arial", 8), width=3, height=2)
+        self.del_btn.pack(pady=2)
+
+        self.scrollbar = tk.Scrollbar(self.list_frame)
+        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        self.listbox = tk.Listbox(self.list_frame, bg="#08080a", fg="#ffffff", selectbackground="#1e1e24", selectforeground="#00ffcc", bd=0, highlightthickness=0, font=("Consolas", 10), yscrollcommand=self.scrollbar.set)
+        self.listbox.pack(fill=tk.BOTH, expand=True)
+        self.scrollbar.config(command=self.listbox.yview)
+        
+        self.listbox.bind("<Double-1>", lambda e: self.play_audio())
+        self.listbox.bind("<Button-3>", lambda e: self.rename_song())
+
+        if HAS_DND:
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind('<<Drop>>', self.handle_drop)
+
+    def load_data(self):
+        if not os.path.exists(DATA_FILE):
+            return
+        try:
+            with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except:
+            return
+
+        raw_playlists = data.get("playlists", {})
+        self.current_playlist_name = data.get("current", "Main List")
+        
+        if not raw_playlists:
+            return
+            
+        self.all_playlists = {}
+        for k, v in raw_playlists.items():
+            new_list = []
+            if not isinstance(v, list): continue
+            for item in v:
+                if isinstance(item, dict):
+                    p = item.get("path", "")
+                    dn = item.get("display_name", os.path.basename(p))
+                    clean_path = os.path.normpath(p.strip('{}'))
+                    new_list.append({"display_name": dn, "path": clean_path})
+                elif isinstance(item, str):
+                    clean_path = os.path.normpath(item.strip('{}'))
+                    new_list.append({"display_name": os.path.basename(clean_path), "path": clean_path})
+            self.all_playlists[k] = new_list
+            
+        if "Main List" not in self.all_playlists:
+            self.all_playlists["Main List"] = []
+        if self.current_playlist_name not in self.all_playlists:
+            self.current_playlist_name = "Main List"
+
+    def save_data(self):
+        try:
+            with open(DATA_FILE, 'w', encoding='utf-8') as f:
+                json.dump({"playlists": self.all_playlists, "current": self.current_playlist_name}, f, ensure_ascii=False, indent=4)
+        except Exception as e:
+            messagebox.showerror("System Save Error", f"Your OS blocked writing data to files!\nError Context: {e}")
+
+    def refresh_listbox(self):
+        self.listbox.delete(0, tk.END)
+        for idx, item in enumerate(self.all_playlists[self.current_playlist_name], start=1):
+            self.listbox.insert(tk.END, f"{idx:02d}. {item['display_name']}")
+        self.pl_title.config(text=f"LIST: {self.current_playlist_name.upper()}")
+
+    def create_playlist(self):
+        name = simpledialog.askstring("New Playlist", "Enter list name:")
+        if name and name.strip():
+            name = name.strip()
+            if name not in self.all_playlists:
+                self.all_playlists[name] = []
+            self.current_playlist_name = name
+            self.refresh_listbox()
+            self.save_data()
+
+    def rename_playlist(self):
+        old_name = self.current_playlist_name
+        new_name = simpledialog.askstring("Rename Playlist", f"Enter new name for '{old_name}':")
+        if new_name and new_name.strip():
+            new_name = new_name.strip()
+            if new_name == old_name: return
+            if new_name in self.all_playlists:
+                messagebox.showerror("Error", "A list with that name already exists!")
+                return
+            self.all_playlists[new_name] = self.all_playlists.pop(old_name)
+            self.current_playlist_name = new_name
+            self.refresh_listbox()
+            self.save_data()
+
+    def delete_playlist(self):
+        if self.current_playlist_name == "Main List":
+            messagebox.showwarning("Warning", "Cannot delete the Main List!")
+            return
+            
+        confirm = messagebox.askyesno("Confirm Delete", f"Are you sure you want to delete '{self.current_playlist_name}'?")
+        if confirm:
+            if pygame:
+                pygame.mixer.music.stop()
+                self.is_playing = False
+                self.play_btn.config(text="▶ PLAY")
+                
+            self.all_playlists.pop(self.current_playlist_name)
+            self.current_playlist_name = "Main List"
+            self.current_index = -1
+            self.current_time_offset = 0.0
+            self.track_duration = 0.0
+            self.timeline.set(0)
+            self.time_start_label.config(text="00:00")
+            self.time_end_label.config(text="00:00")
+            
+            self.refresh_listbox()
+            self.save_data()
+
+    def handle_drop(self, event):
+        files = self.root.tk.splitlist(event.data)
+        for f_path in files:
+            clean_path = os.path.normpath(f_path.strip('{}'))
+            if clean_path.lower().endswith(('.mp3', '.ogg', '.wav', '.mp4')):
+                self.all_playlists[self.current_playlist_name].append({
+                    "display_name": os.path.basename(clean_path),
+                    "path": clean_path
+                })
+        self.refresh_listbox()
+        self.save_data()
+
+    def manual_add_files(self):
+        from tkinter import filedialog
+        files = filedialog.askopenfilenames(filetypes=[("Media Files", "*.mp3 *.ogg *.wav *.mp4")])
+        for f_path in files:
+            clean_path = os.path.normpath(f_path)
+            self.all_playlists[self.current_playlist_name].append({
+                "display_name": os.path.basename(clean_path),
+                "path": clean_path
+            })
+        self.refresh_listbox()
+        self.save_data()
+
+    def move_up(self):
+        sel = self.listbox.curselection()
+        if sel and sel[0] > 0:
+            idx = sel[0]
+            lst = self.all_playlists[self.current_playlist_name]
+            lst[idx], lst[idx-1] = lst[idx-1], lst[idx]
+            self.refresh_listbox()
+            self.listbox.selection_set(idx-1)
+            self.save_data()
+
+    def move_down(self):
+        sel = self.listbox.curselection()
+        lst = self.all_playlists[self.current_playlist_name]
+        if sel and sel[0] < len(lst) - 1:
+            idx = sel[0]
+            lst[idx], lst[idx+1] = lst[idx+1], lst[idx]
+            self.refresh_listbox()
+            self.listbox.selection_set(idx+1)
+            self.save_data()
+
+    def delete_song(self):
+        sel = self.listbox.curselection()
+        if sel:
+            self.all_playlists[self.current_playlist_name].pop(sel[0])
+            self.refresh_listbox()
+            self.save_data()
+
+    def rename_song(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        item = self.all_playlists[self.current_playlist_name][idx]
+        new_title = simpledialog.askstring("Rename Track", "Enter new track display title:", initialvalue=item["display_name"])
+        if new_title and new_title.strip():
+            item["display_name"] = new_title.strip()
+            self.refresh_listbox()
+            self.listbox.selection_set(idx)
+            self.save_data()
+
+    def switch_playlist(self):
+        names = list(self.all_playlists.keys())
+        top = tk.Toplevel(self.root)
+        top.title("Select")
+        top.geometry("220x220")
+        top.configure(bg="#1a1a1c")
+        top.resizable(False, False)
+        
+        lb = tk.Listbox(top, bg="#08080a", fg="#fff", selectbackground="#2d2d30", selectforeground="#00ffcc", bd=0)
+        lb.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        for n in names: lb.insert(tk.END, n)
+        
+        def pick():
+            sel = lb.curselection()
+            if sel:
+                self.current_playlist_name = names[sel[0]]
+                self.refresh_listbox()
+                top.destroy()
+                self.save_data()
+                
+        tk.Button(top, text="LOAD LIST", command=pick, bg="#2d2d30", fg="#fff", bd=1, font=("Arial", 8, "bold")).pack(pady=6)
+
+    def toggle_play_pause(self):
+        if not pygame: return
+        if self.is_playing:
+            pygame.mixer.music.pause()
+            self.is_playing = False
+            self.play_btn.config(text="▶ PLAY")
+        else:
+            if pygame.mixer.music.get_pos() != -1 and self.current_index != -1:
+                pygame.mixer.music.unpause()
+                self.is_playing = True
+                self.play_btn.config(text="⏸ PAUSE")
+            else:
+                self.play_audio()
+
+    def play_audio(self):
+        if not pygame: return
+        selected = self.listbox.curselection()
+        lst = self.all_playlists[self.current_playlist_name]
+        
+        if selected:
+            self.current_index = selected[0]
+        elif lst and self.current_index == -1:
+            self.current_index = 0
+            self.listbox.selection_set(0)
+            
+        if self.current_index != -1 and self.current_index < len(lst):
+            item = lst[self.current_index]
+            file_path = item["path"]
+            display_name = item["display_name"]
+            
+            if file_path.lower().endswith('.mp4'):
+                if not HAS_MOVIEPY:
+                    self.title_label.config(text="Error: Missing MoviePy Component")
+                    return
+                self.title_label.config(text="Extracting Audio Stream... Please Wait...")
+                self.root.update()
+                
+                temp_audio_path = file_path.replace('.mp4', '_temp_classic.mp3')
+                try:
+                    if not os.path.exists(temp_audio_path):
+                        video = mp.VideoFileClip(file_path)
+                        video.audio.write_audiofile(temp_audio_path, bitrate="128k", fps=22050, logger=None, ffmpeg_params=["-threads", "4"])
+                        video.close()
+                    file_path = temp_audio_path
+                    if temp_audio_path not in self.temp_audio_files:
+                        self.temp_audio_files.append(temp_audio_path)
+                except:
+                    self.title_label.config(text="Stream Error")
+                    return
+
+            try:
+                self.active_file_path = file_path 
+                self.current_time_offset = 0.0  
+                pygame.mixer.music.load(file_path)
+                pygame.mixer.music.play(loops=-1 if self.is_looping else 0)
+                self.title_label.config(text=display_name)
+                self.is_playing = True
+                self.play_btn.config(text="⏸ PAUSE")
+                
+                sound = pygame.mixer.Sound(file_path)
+                self.track_duration = sound.get_length()
+                self.timeline.config(to=self.track_duration)
+                self.time_end_label.config(text=self.format_time(self.track_duration))
+            except:
+                self.title_label.config(text="Format Decoding Error")
+
+    def toggle_loop(self):
+        self.is_looping = not self.is_looping
+        if self.is_looping:
+            self.loop_btn.config(text="🔁 LOOP: ON", fg="#00ffcc")
+            if pygame and pygame.mixer.music.get_busy():
+                pos = (pygame.mixer.music.get_pos() / 1000.0) + self.current_time_offset
+                if pos >= self.track_duration: pos = 0.0
+                pygame.mixer.music.play(loops=-1, start=pos)
+        else:
+            self.loop_btn.config(text="🔁 LOOP: OFF", fg="#ffffff")
+            if pygame and pygame.mixer.music.get_busy():
+                pos = (pygame.mixer.music.get_pos() / 1000.0) + self.current_time_offset
+                if pos >= self.track_duration: pos = 0.0
+                pygame.mixer.music.play(loops=0, start=pos)
+
+    def change_volume(self, val):
+        if pygame:
+            volume_level = float(val) / 100.0
+            pygame.mixer.music.set_volume(volume_level)
+
+    def seek_audio_robust(self, event):
+        if pygame and self.active_file_path:
+            try:
+                target_seconds = float(self.timeline.get())
+                self.current_time_offset = target_seconds
+                
+                pygame.mixer.music.load(self.active_file_path)
+                pygame.mixer.music.play(loops=-1 if self.is_looping else 0, start=target_seconds)
+                
+                if not self.is_playing:
+                    pygame.mixer.music.pause()
+                
+                self.time_start_label.config(text=self.format_time(target_seconds))
+            except:
+                pass
+
+    def format_time(self, seconds):
+        mins = int(seconds // 60)
+        secs = int(seconds % 60)
+        return f"{mins:02d}:{secs:02d}"
+
+    def update_timeline(self):
+        if pygame and self.is_playing:
+            raw_pos = pygame.mixer.music.get_pos() / 1000.0
+            current_pos = raw_pos + self.current_time_offset
+            
+            # Check if track has natively concluded
+            if self.track_duration > 0 and current_pos >= self.track_duration:
+                self.current_time_offset = 0.0
+                current_pos = 0.0
+                
+                # AUTO-ADVANCE LOGIC: If a loop is not requested, hop to the next track!
+                if not self.is_looping:
+                    lst = self.all_playlists[self.current_playlist_name]
+                    if lst:
+                        next_idx = self.current_index + 1
+                        if next_idx >= len(lst):
+                            next_idx = 0 # Loop playlist back around to start if it hits the end
+                        
+                        self.current_index = next_idx
+                        self.listbox.selection_clear(0, tk.END)
+                        self.listbox.selection_set(next_idx)
+                        self.play_audio()
+                        # Exit early to prevent updating timeline element values with stale tracking context
+                        self.root.after(1000, self.update_timeline)
+                        return
+                
+            self.timeline.set(current_pos)
+            self.time_start_label.config(text=self.format_time(current_pos))
+            
+        self.root.after(1000, self.update_timeline)
+
+    def on_closing(self):
+        self.save_data()
+        if pygame:
+            pygame.mixer.music.stop()
+            pygame.mixer.quit()
+        for path in self.temp_audio_files:
+            try:
+                if os.path.exists(path): os.remove(path)
+            except: pass
+        self.root.destroy()
+
+if __name__ == "__main__":
+    if HAS_DND:
+        root = TkinterDnD.Tk()
+    else:
+        root = tk.Tk()
+    app = QianQianClassicClone(root)
+    root.mainloop()
